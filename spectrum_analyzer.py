@@ -1,6 +1,9 @@
+import os
 import sys
+from pathlib import Path
 import numpy as np
 import time
+import joblib
 from scipy.signal import (firwin, lfilter, kaiserord, find_peaks)
 import pyqtgraph as pg
 from PyQt6.QtWidgets import (
@@ -10,10 +13,126 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QCursor
+
+from signal_ml import capture_pluto_block, extract_signal_features
+
+
+def bootstrap_libiio():
+    """Locate libiio.dll and add its directory to the process PATH."""
+    script_dir = Path(__file__).resolve().parent
+    search_dirs = [
+        script_dir / "lib" / "libiio",
+        script_dir / "lib",
+        Path(r"C:\Program Files\Analog Devices\iio"),
+        Path(r"C:\Program Files\Analog Devices\IIOLibrary"),
+        Path(r"C:\Program Files\Analog Devices\libiio"),
+        Path(r"C:\Program Files\iio"),
+        Path(r"C:\Program Files (x86)\Analog Devices\iio"),
+    ]
+
+    for directory in search_dirs:
+        dll_path = directory / "libiio.dll"
+        if dll_path.exists():
+            dir_str = str(directory)
+            if hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(dir_str)
+            os.environ["PATH"] = dir_str + os.pathsep + os.environ.get("PATH", "")
+            return dir_str
+    return None
+
+
+LIBIIO_PATH = bootstrap_libiio()
+
 try:
     import adi
+    ADI_IMPORT_ERROR = None
 except Exception:
     adi = None
+    ADI_IMPORT_ERROR = str(sys.exc_info()[1])
+
+
+def set_if_supported(device, attr_name, value):
+    """Set an SDR attribute only if the connected device exposes it."""
+    if hasattr(device, attr_name):
+        setattr(device, attr_name, value)
+
+
+def discover_pluto_uris():
+    """Return candidate Pluto connection URIs from an IIO scan."""
+    uris = []
+    seen = set()
+
+    def add_uri(uri):
+        if uri not in seen:
+            seen.add(uri)
+            uris.append(uri)
+
+    try:
+        import iio
+        scan = iio.scan_contexts()
+        if isinstance(scan, dict):
+            usb_uris = []
+            other_uris = []
+            for uri, description in scan.items():
+                desc = (description or "").lower()
+                if "pluto" in desc or "ad936" in desc or uri.startswith(("usb:", "ip:")):
+                    if uri.startswith("usb:"):
+                        usb_uris.append(uri)
+                    else:
+                        other_uris.append(uri)
+            for uri in usb_uris + other_uris:
+                add_uri(uri)
+        else:
+            for ctx in scan:
+                uri = ctx.uri if hasattr(ctx, "uri") else str(ctx)
+                description = getattr(ctx, "description", "") or ""
+                desc = description.lower()
+                if "pluto" in desc or "ad936" in desc or uri.startswith(("usb:", "ip:")):
+                    add_uri(uri)
+                elif uri:
+                    add_uri(uri)
+    except Exception:
+        pass
+
+    for uri in ("", "ip:192.168.2.1", "ip:pluto.local"):
+        add_uri(uri)
+    return uris
+
+
+def connect_pluto(sample_rate, rf_bw):
+    """
+    Connect to an ADALM Pluto SDR.
+    Returns (device, connection_label, error_message).
+    """
+    if adi is None:
+        return None, None, ADI_IMPORT_ERROR or "pyadi-iio is not installed"
+
+    if not hasattr(adi, "Pluto"):
+        return None, None, "pyadi-iio does not expose adi.Pluto on this installation"
+
+    errors = []
+    for uri in discover_pluto_uris():
+        label = uri or "auto-detect"
+        try:
+            kwargs = {"uri": uri} if uri else {}
+            sdr = adi.Pluto(**kwargs)
+            sdr.sample_rate = int(sample_rate)
+            sdr.rx_lo = int(2.25e9)
+            sdr.rx_rf_bandwidth = int(rf_bw)
+            sdr.rx_buffer_size = 4192 * 8
+            set_if_supported(sdr, "gain_control_mode_chan0", "manual")
+            set_if_supported(sdr, "rx_hardwaregain_chan0", 60)
+            set_if_supported(sdr, "rx_hardwaregain_chan1", 60)
+            return sdr, label, None
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    if LIBIIO_PATH is None:
+        hint = "libiio.dll not found. Run setup.bat, then reconnect the Pluto."
+    else:
+        hint = "Connect the Pluto over USB or network (192.168.2.1) and install USB drivers if needed."
+
+    return None, None, f"No ADALM Pluto detected. {'; '.join(errors)} {hint}"
 
 ##############################################################################
 # DraggableTextItem for markers
@@ -103,26 +222,33 @@ class MainWindow(QMainWindow):
         self.sweep_stop = 6e9
         self.sweep_steps = 2000
 
-        # Create and configure the SDR (RX only) if available
+        # Create and configure the ADALM Pluto SDR (RX only).
         self.sdr = None
         self.sdr_connected = False
-        if adi is not None:
-            try:
-                self.sdr = adi.ad9361(uri='ip:192.168.2.1')
-                self.sdr.sample_rate = int(self.sample_rate)
-                self.sdr.rx_lo = int(2.25e9)  # default center freq
-                self.sdr.rx_rf_bandwidth = int(self.rf_bw)
-                self.sdr.rx_buffer_size = 4192 * 8
-                self.sdr.gain_control_mode_chan0 = 'manual'
-                self.sdr.rx_hardwaregain_chan0 = 60
-                self.sdr.rx_hardwaregain_chan1 = 60
-                self.sdr_connected = True
-            except Exception as e:
-                print(f"ADALM Pluto initialization failed: {e}")
-                self.sdr = None
-                self.sdr_connected = False
+        self.sdr_connection_label = None
+        self.sdr_error = None
+        self.signal_model = None
+        self.signal_model_path = None
+        self.signal_model_classes = None
+        self.signal_prediction_label = None
+        self.live_classify_enabled = False
+        self.live_classify_button = None
+
+        self.sdr, self.sdr_connection_label, self.sdr_error = connect_pluto(
+            self.sample_rate, self.rf_bw
+        )
+        self.sdr_connected = self.sdr is not None
+
+        if self.sdr_connected:
+            print(f"Connected to ADALM Pluto ({self.sdr_connection_label})")
         else:
-            print("pyadi-iio (adi) not available; ADALM Pluto support disabled.")
+            print(f"ADALM Pluto not connected: {self.sdr_error}")
+            if ADI_IMPORT_ERROR:
+                print(f"adi import error: {ADI_IMPORT_ERROR}")
+            if LIBIIO_PATH:
+                print(f"libiio loaded from: {LIBIIO_PATH}")
+            else:
+                print("libiio.dll not found. Run setup.bat to install it.")
 
         # Lock-in low-pass filter
         self.b_filt = design_filter(self.sample_rate, self.cutoff_hz)
@@ -183,6 +309,21 @@ class MainWindow(QMainWindow):
         self.save_button.clicked.connect(self.save_data)
         control_layout.addWidget(self.save_button)
 
+        # Load classification model
+        self.load_model_button = QPushButton("Load Signal Model")
+        self.load_model_button.clicked.connect(self.load_signal_model)
+        control_layout.addWidget(self.load_model_button)
+
+        # Classify current capture
+        self.classify_button = QPushButton("Classify Capture")
+        self.classify_button.clicked.connect(self.classify_current_capture)
+        control_layout.addWidget(self.classify_button)
+
+        # Toggle continuous live classification
+        self.live_classify_button = QPushButton("Live Classify: Off")
+        self.live_classify_button.clicked.connect(self.toggle_live_classification)
+        control_layout.addWidget(self.live_classify_button)
+
         # Reset Peak Hold
         self.reset_peak_button = QPushButton("Reset Peak Hold")
         self.reset_peak_button.clicked.connect(self.reset_peak_hold)
@@ -197,6 +338,9 @@ class MainWindow(QMainWindow):
         # Current Frequency Label
         self.freq_label = QLabel("Current Frequency: N/A")
         control_layout.addWidget(self.freq_label)
+
+        self.signal_prediction_label = QLabel("Signal Type: N/A")
+        control_layout.addWidget(self.signal_prediction_label)
 
         main_layout.addWidget(control_panel)
 
@@ -410,6 +554,94 @@ class MainWindow(QMainWindow):
             np.savetxt(filename, data, delimiter=",", header=header)
             print(f"Data saved to {filename}")
 
+    def load_signal_model(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Signal Model",
+            "",
+            "Joblib Files (*.joblib);;All Files (*)"
+        )
+        if not filename:
+            return
+
+        try:
+            self.signal_model = joblib.load(filename)
+            self.signal_model_path = filename
+            metadata_path = Path(filename).with_suffix(".metadata.json")
+            self.signal_model_classes = None
+            if metadata_path.exists():
+                import json
+
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                self.signal_model_classes = metadata.get("class_names")
+            self.status.showMessage(f"Loaded signal model: {filename}", 3000)
+            self.signal_prediction_label.setText(f"Signal Type: model loaded")
+            print(f"Loaded signal model from {filename}")
+        except Exception as exc:
+            self.signal_model = None
+            self.signal_model_path = None
+            self.signal_model_classes = None
+            self.status.showMessage(f"Failed to load model: {exc}", 4000)
+            print(f"Failed to load signal model: {exc}")
+
+    def toggle_live_classification(self):
+        self.live_classify_enabled = not self.live_classify_enabled
+        if self.live_classify_button is not None:
+            self.live_classify_button.setText(
+                "Live Classify: On" if self.live_classify_enabled else "Live Classify: Off"
+            )
+
+        if self.live_classify_enabled and self.signal_model is None:
+            self.status.showMessage("Load a trained signal model first.", 3000)
+            self.live_classify_enabled = False
+            self.live_classify_button.setText("Live Classify: Off")
+            return
+
+        state = "enabled" if self.live_classify_enabled else "disabled"
+        self.status.showMessage(f"Live classification {state}", 2000)
+
+    def classify_samples(self, samples):
+        if self.signal_model is None:
+            return None, None
+
+        features = extract_signal_features(samples, self.sample_rate).reshape(1, -1)
+        prediction = self.signal_model.predict(features)[0]
+        confidence = None
+        classifier = getattr(self.signal_model, "named_steps", {}).get("classifier")
+        if classifier is not None and hasattr(classifier, "predict_proba"):
+            scaled = self.signal_model.named_steps["scaler"].transform(features)
+            proba = self.signal_model.named_steps["classifier"].predict_proba(scaled)[0]
+            if hasattr(self.signal_model.named_steps["classifier"], "classes_"):
+                class_index = int(np.where(self.signal_model.named_steps["classifier"].classes_ == prediction)[0][0])
+                confidence = float(proba[class_index])
+        return prediction, confidence
+
+    def classify_current_capture(self):
+        if self.signal_model is None:
+            self.status.showMessage("Load a trained signal model first.", 3000)
+            return
+        if not getattr(self, 'sdr_connected', False):
+            self.status.showMessage("ADALM Pluto is not connected.", 3000)
+            return
+
+        try:
+            block = capture_pluto_block(self.sdr, int(self.num_samples))
+            block = (block / (2 ** 12)) * 5.5
+            prediction, confidence = self.classify_samples(block)
+            if prediction is None:
+                return
+
+            if confidence is None:
+                message = f"Signal Type: {prediction}"
+            else:
+                message = f"Signal Type: {prediction} ({confidence:.2f})"
+            self.signal_prediction_label.setText(message)
+            self.status.showMessage(message, 4000)
+            print(message)
+        except Exception as exc:
+            self.status.showMessage(f"Classification failed: {exc}", 4000)
+            print(f"Classification failed: {exc}")
+
     def reset_peak_hold(self):
         self.peak_hold_data.clear()
         self.peak_curve.setData([], [])
@@ -491,9 +723,16 @@ class MainWindow(QMainWindow):
         if self.is_paused:
             return
 
-        # If SDR is not connected, show 'no detected signals' and clear data
+        # If SDR is not connected, show an error and clear data
         if not getattr(self, 'sdr_connected', False):
-            self.status.showMessage("No ADALM Pluto SDR detected or initialized")
+            if ADI_IMPORT_ERROR:
+                self.status.showMessage(
+                    f"ADALM Pluto unavailable: {ADI_IMPORT_ERROR}. Run setup.bat and relaunch."
+                )
+            elif self.sdr_error:
+                self.status.showMessage(self.sdr_error)
+            else:
+                self.status.showMessage("No ADALM Pluto SDR detected. Connect the device and relaunch.")
             if self.freq_list or self.amp_list:
                 self.freq_list.clear()
                 self.amp_list.clear()
@@ -516,7 +755,9 @@ class MainWindow(QMainWindow):
             # Accumulate signals
             accumulated_signal = np.zeros(self.num_samples * self.num_reads, dtype=np.complex64)
             for j in range(self.num_reads):
-                rx_signal = self.sdr.rx()[0]
+                rx_raw = self.sdr.rx()
+                # Pluto can return a single ndarray or a per-channel collection.
+                rx_signal = rx_raw[0] if isinstance(rx_raw, (tuple, list)) else rx_raw
                 # Arbitrary scaling factor
                 accumulated_signal[j*self.num_samples:(j+1)*self.num_samples] = (rx_signal / 2**12) * 5.5
 
@@ -524,6 +765,19 @@ class MainWindow(QMainWindow):
             amp_lin = self.extract_amplitude(accumulated_signal)
             amp_db = 20 * np.log10(amp_lin)
             freq_ghz = freq / 1e9
+
+            if self.live_classify_enabled and self.signal_model is not None:
+                try:
+                    prediction, confidence = self.classify_samples(accumulated_signal)
+                    if prediction is not None:
+                        if confidence is None:
+                            signal_message = f"Signal Type: {prediction}"
+                        else:
+                            signal_message = f"Signal Type: {prediction} ({confidence:.2f})"
+                        self.signal_prediction_label.setText(signal_message)
+                        self.status.showMessage(signal_message, 1200)
+                except Exception as exc:
+                    self.status.showMessage(f"Live classification failed: {exc}", 2000)
 
             self.freq_list.append(freq_ghz)
             self.amp_list.append(amp_db)

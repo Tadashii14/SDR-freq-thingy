@@ -1,0 +1,33 @@
+{
+  "class_names": [
+    "chirp",
+    "lte",
+    "msk",
+    "qam16",
+    "qpsk",
+    "sinewave"
+  ],
+  "feature_names": [
+    "mean_i",
+    "mean_q",
+    "std_i",
+    "std_q",
+    "rms",
+    "peak_to_rms",
+    "mean_power",
+    "std_power",
+    "power_skew",
+    "power_kurtosis",
+    "phase_std",
+    "phase_diff_mean",
+    "phase_diff_std",
+    "spectral_centroid",
+    "spectral_spread",
+    "spectral_flatness",
+    "spectral_entropy",
+    "occupied_bandwidth_ratio",
+    "iq_correlation"
+  ],
+  "sample_rate": 1000000.0,
+  "model_path": "artifacts\\signal_classifier\\signal_classifier.joblib"
+}
